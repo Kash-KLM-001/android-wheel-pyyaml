@@ -4,6 +4,11 @@ Prebuilt Android (arm64-v8a, API 24 / Android 7.0+) wheels for [`pyyaml`](https:
 
 ## Wheels
 
+This repo provides **both** variants:
+- **C-extension wheels** (`cp3XX-cp3XX-android_24_arm64_v8a`): built with libyaml/Cython (`_yaml` extension, CLoader/CSafeLoader etc. available).
+- **Pure-Python wheel** (`py3-none-any`): no compiled extension; uses Python loaders/dumpers (`yaml.safe_load` works, but `C*` loaders are unavailable).
+
+
 - Package: `pyyaml==6.0.5`
 - Platform tag: `android_24_arm64_v8a`
 - Python versions:
