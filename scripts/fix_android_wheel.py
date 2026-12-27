@@ -25,7 +25,7 @@ for root, _, files in os.walk(tmp):
         if not n.endswith('.so'):
             continue
         p = os.path.join(root, n)
-        m = re.search(r'\.(cpython-\d+|cp\d+)[^.]*\.so$', n)
+        m = re.search(r'\.(?:cpython-(?:cp)?\d+|cp\d+)[^.]*\.so$', n)
         if m and not n.endswith(want_suffix) and '.abi3.' not in n:
             new_n = n[:m.start()] + want_suffix
             os.rename(p, os.path.join(root, new_n))

@@ -46,7 +46,26 @@ jobs:
           chmod +x scripts/setup-android-python.sh
           bash scripts/setup-android-python.sh
 
-      - name: Build wheel
+      - name: Build libyaml for Android
+        env:
+          NDK: /tmp/android-ndk-r31-beta1
+          NDKBIN: /tmp/android-ndk-r31-beta1/toolchains/llvm/prebuilt/linux-arm64/bin
+        run: |
+          set -euo pipefail
+          cd /tmp
+          curl -sSL --retry 3 https://github.com/yaml/libyaml/releases/download/0.2.5/yaml-0.2.5.tar.gz -o yaml.tar.gz
+          tar -xzf yaml.tar.gz
+          cd yaml-0.2.5
+          export CC="$NDKBIN/aarch64-linux-android24-clang"
+          export AR="$NDKBIN/llvm-ar"
+          export RANLIB="$NDKBIN/llvm-ranlib"
+          export CFLAGS="--target=aarch64-linux-android24 -D__ANDROID_API__=24 -O2 -fPIC"
+          export LDFLAGS="--target=aarch64-linux-android24"
+          ./configure --host=aarch64-linux-android --prefix=/tmp/libyaml-android --disable-shared --enable-static
+          make -j"$(nproc)"
+          make install
+
+      - name: Build wheels (C extension + pure python)
         env:
           PYVER: ${{ matrix.python-version }}
           NDK: /tmp/android-ndk-r31-beta1
@@ -54,45 +73,66 @@ jobs:
         run: |
           set -euo pipefail
           PREFIX=/tmp/androidpy/prefix
-          CP=cp$(echo "$PYVER" | tr -d .)
+          PYVER_NO_DOT=$(echo "$PYVER" | tr -d .)
           export PATH="$NDKBIN:$PATH"
           export CC="$NDKBIN/aarch64-linux-android24-clang"
           export CXX="$NDKBIN/aarch64-linux-android24-clang++"
           export AR="$NDKBIN/llvm-ar"
           export RANLIB="$NDKBIN/llvm-ranlib"
           export STRIP="$NDKBIN/llvm-strip"
-          export CFLAGS="-O2 --target=aarch64-linux-android24 -D__ANDROID_API__=24 -static-libstdc++ -I$PREFIX/include/python$PYVER"
-          export LDFLAGS="--target=aarch64-linux-android24 -L$PREFIX/lib -static-libstdc++"
-          export SETUPTOOLS_EXT_SUFFIX=".cpython-${CP}-aarch64-linux-android.so"
+          export CFLAGS="-O2 --target=aarch64-linux-android24 -D__ANDROID_API__=24 -static-libstdc++ -I$PREFIX/include/python$PYVER -I/tmp/libyaml-android/include"
+          export LDFLAGS="--target=aarch64-linux-android24 -L$PREFIX/lib -L/tmp/libyaml-android/lib -static-libstdc++"
+          export SETUPTOOLS_EXT_SUFFIX=".cpython-${PYVER_NO_DOT}-aarch64-linux-android.so"
 
-          mkdir -p /tmp/src /tmp/wheels
+          mkdir -p /tmp/src
           SDIST_URL=$(python -c "import json,urllib.request,sys; d=json.load(urllib.request.urlopen('https://pypi.org/pypi/%s/%s/json'%(sys.argv[1],sys.argv[2]))); print(next(u['url'] for u in d['urls'] if u['packagetype']=='sdist'))" "$PACKAGE" "$VERSION")
           curl -sSL --retry 3 --max-time 600 "$SDIST_URL" -o /tmp/src/sdist.tar.gz
-          mkdir -p /tmp/src/work
+
+          # Pure python wheel (no libyaml ext)
+          rm -rf /tmp/src/work /tmp/wheels && mkdir -p /tmp/src/work /tmp/wheels
           tar -xzf /tmp/src/sdist.tar.gz -C /tmp/src/work --strip-components=1
           cd /tmp/src/work
+          PYYAML_FORCE_LIBYAML=0 PYYAML_FORCE_CYTHON=0 python -m pip wheel --no-build-isolation --no-deps --wheel-dir /tmp/wheels .
+          mkdir -p /tmp/out_pure
+          cp /tmp/wheels/*.whl /tmp/out_pure/
+          ls -lh /tmp/out_pure/
 
-          python -m pip wheel --no-build-isolation --no-deps --wheel-dir /tmp/wheels .
-          ls -lh /tmp/wheels/*.whl
-
-      - name: Fix wheel (rename tag to android_24_arm64_v8a, remove libc++_shared)
-        env:
-          PYVER: ${{ matrix.python-version }}
-        run: |
-          python scripts/fix_android_wheel.py "$PYVER"
+          # C extension wheel (libyaml)
+          rm -rf /tmp/src/work /tmp/wheels && mkdir -p /tmp/src/work /tmp/wheels
+          tar -xzf /tmp/src/sdist.tar.gz -C /tmp/src/work --strip-components=1
+          cd /tmp/src/work
+          PYYAML_FORCE_LIBYAML=1 PYYAML_FORCE_CYTHON=1 python -m pip wheel --no-build-isolation --no-deps --wheel-dir /tmp/wheels .
+          python /github/workspace/scripts/fix_android_wheel.py "$PYVER" || python "$GITHUB_WORKSPACE/scripts/fix_android_wheel.py" "$PYVER"
+          mkdir -p /tmp/out_c
+          cp /tmp/out/*.whl /tmp/out_c/
+          ls -lh /tmp/out_c/
 
       - name: Verify
         run: |
-          WHL=$(ls /tmp/out/*.whl | head -1)
-          echo "WHEEL=$WHL"
-          unzip -p "$WHL" '*/WHEEL' | grep -E 'Tag:|Root-Is-Purelib:'
-          unzip -p "$WHL" '*/METADATA' | grep -E '^(Name|Version|Requires-Python):'
-          rm -rf /tmp/inspect && mkdir -p /tmp/inspect && unzip -q "$WHL" -d /tmp/inspect
-          for so in $(find /tmp/inspect -name '*.so'); do echo "-- $so"; patchelf --print-needed "$so"; done
+          echo "=== PURE ==="
+          for WHL in /tmp/out_pure/*.whl; do
+            echo "WHEEL=$WHL"
+            unzip -p "$WHL" '*/WHEEL' | grep -E 'Tag:|Root-Is-Purelib:' || true
+            unzip -l "$WHL" | grep '\.so' || echo "(no .so - pure python)"
+          done
+          echo "=== C EXT ==="
+          for WHL in /tmp/out_c/*.whl; do
+            echo "WHEEL=$WHL"
+            unzip -p "$WHL" '*/WHEEL' | grep -E 'Tag:|Root-Is-Purelib:'
+            rm -rf /tmp/inspect && mkdir -p /tmp/inspect && unzip -q "$WHL" -d /tmp/inspect
+            for so in $(find /tmp/inspect -name '*.so'); do echo "-- $so"; patchelf --print-needed "$so"; done
+          done
 
-      - name: Upload wheel
+      - name: Upload pure-python wheel
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.PACKAGE }}-${{ matrix.python-version }}
-          path: /tmp/out/*.whl
+          name: ${{ env.PACKAGE }}-pure-${{ matrix.python-version }}
+          path: /tmp/out_pure/*.whl
+          retention-days: 30
+
+      - name: Upload C-extension wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}-c-${{ matrix.python-version }}
+          path: /tmp/out_c/*.whl
           retention-days: 30
